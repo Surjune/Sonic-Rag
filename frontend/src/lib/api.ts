@@ -12,7 +12,7 @@ import type {
   StatsResponse,
 } from './types'
 
-const BASE = import.meta.env.VITE_API_BASE ?? ''
+const BASE = import.meta.env?.VITE_API_BASE ?? ''
 
 export class ApiError extends Error {
   constructor(
@@ -48,16 +48,125 @@ async function parse<T>(response: Response): Promise<T> {
   return body as T
 }
 
-export async function getHealth(): Promise<HealthResponse> {
-  return parse<HealthResponse>(await fetch(`${BASE}/health`))
+// Render sleeps after 15 idle minutes. A page visit or an API action may wake
+// it, but we never send periodic keep-alive traffic. Cache a recent check, and
+// share the same bounded wake-up sequence between concurrent callers.
+const READY_CACHE_MS = 10 * 60_000
+const WAKE_LIMIT_MS = 120_000
+const PROBE_LIMIT_MS = 15_000
+
+type HealthState = {
+  health: HealthResponse | null
+  error: string | null
+  connecting: boolean
+}
+let healthState: HealthState = { health: null, error: null, connecting: false }
+let lastChecked = -Infinity
+let wake: Promise<HealthResponse> | null = null
+const listeners = new Set<() => void>()
+
+export function getHealthState(): HealthState {
+  return healthState
+}
+
+export function subscribeHealth(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+function publishHealth(state: HealthState): void {
+  healthState = state
+  listeners.forEach((listener) => listener())
+}
+
+async function probeHealth(timeout: number): Promise<HealthResponse> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeout)
+  try {
+    const response = await fetch(`${BASE}/health`, {
+      signal: controller.signal,
+      cache: 'no-store',
+    })
+    const result = await parse<HealthResponse>(response)
+    if (typeof result.index_loaded !== 'boolean') {
+      throw new ApiError('Invalid health response', 'BAD_RESPONSE', response.status)
+    }
+    return result
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function wakeBackend(): Promise<HealthResponse> {
+  const deadline = Date.now() + WAKE_LIMIT_MS
+  let delay = 2000
+  do {
+    try {
+      // A valid degraded health response is a real backend status (e.g. the
+      // index could not load). Surface it rather than retrying indefinitely.
+      return await probeHealth(Math.min(PROBE_LIMIT_MS, deadline - Date.now()))
+    } catch (error) {
+      // Do not retry permanent HTTP errors. A Render startup page may be HTML
+      // with status 200, or a transient 502/503/504; network errors also retry.
+      if (error instanceof ApiError
+        && !(error.status === 200 || [502, 503, 504].includes(error.status))) {
+        throw error
+      }
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, remaining)))
+    delay = Math.min(delay * 2, 10_000)
+  } while (Date.now() < deadline)
+
+  throw new ApiError('Backend did not respond within 2 minutes. Try again when it is ready.', 'WAKE_TIMEOUT', 503)
+}
+
+export function getHealth(force = false): Promise<HealthResponse> {
+  if (wake) return wake
+  if (!force && healthState.health && Date.now() - lastChecked < READY_CACHE_MS) {
+    return Promise.resolve(healthState.health)
+  }
+  publishHealth({ ...healthState, error: null, connecting: true })
+  wake = wakeBackend()
+    .then((health) => {
+      lastChecked = Date.now()
+      publishHealth({ health, error: null, connecting: false })
+      return health
+    })
+    .catch((error: unknown) => {
+      lastChecked = -Infinity
+      publishHealth({
+        health: null,
+        error: error instanceof Error ? error.message : 'Backend unreachable',
+        connecting: false,
+      })
+      throw error
+    })
+    .finally(() => { wake = null })
+  return wake
+}
+
+// Only invoked for real API work. After an idle period, allow the backend to
+// wake before sending the request; never automatically replay a POST.
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  await getHealth()
+  try {
+    const response = await fetch(url, init)
+    if ([502, 503, 504].includes(response.status)) lastChecked = -Infinity
+    return response
+  } catch (error) {
+    lastChecked = -Infinity
+    throw error
+  }
 }
 
 export async function getAudit(limit = 50): Promise<AuditResponse> {
-  return parse<AuditResponse>(await fetch(`${BASE}/api/audit?limit=${limit}`))
+  return parse<AuditResponse>(await apiFetch(`${BASE}/api/audit?limit=${limit}`))
 }
 
 export async function getStats(): Promise<StatsResponse> {
-  return parse<StatsResponse>(await fetch(`${BASE}/api/stats`))
+  return parse<StatsResponse>(await apiFetch(`${BASE}/api/stats`))
 }
 
 export async function postQuery(
@@ -70,7 +179,7 @@ export async function postQuery(
     provider?: string | null
   } = {},
 ): Promise<QueryResponse> {
-  const response = await fetch(`${BASE}/api/query`, {
+  const response = await apiFetch(`${BASE}/api/query`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -89,7 +198,7 @@ export async function previewChunking(
   text: string,
   lang = 'en',
 ): Promise<PreviewResponse> {
-  const response = await fetch(`${BASE}/api/chunking/preview`, {
+  const response = await apiFetch(`${BASE}/api/chunking/preview`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, lang }),
@@ -98,7 +207,7 @@ export async function previewChunking(
 }
 
 export async function getChunkingComparison(): Promise<CompareResponse> {
-  return parse<CompareResponse>(await fetch(`${BASE}/api/chunking/compare`))
+  return parse<CompareResponse>(await apiFetch(`${BASE}/api/chunking/compare`))
 }
 
 export async function postVoice(
@@ -110,7 +219,7 @@ export async function postVoice(
   if (options.language) form.append('language', options.language)
   form.append('top_k', String(options.topK ?? 5))
   if (options.provider) form.append('provider', options.provider)
-  return parse<QueryResponse>(await fetch(`${BASE}/api/voice`, { method: 'POST', body: form }))
+  return parse<QueryResponse>(await apiFetch(`${BASE}/api/voice`, { method: 'POST', body: form }))
 }
 
 interface SseHandlers {
@@ -204,7 +313,7 @@ export async function streamVoice(
   if (options.provider) form.append('provider', options.provider)
 
   await consumeSse(
-    await fetch(`${BASE}/api/voice/stream`, { method: 'POST', body: form }),
+    await apiFetch(`${BASE}/api/voice/stream`, { method: 'POST', body: form }),
     handlers,
   )
 }
@@ -216,7 +325,7 @@ export async function streamQuery(
   options: { language?: Language | null; topK?: number; provider?: string | null } = {},
 ): Promise<void> {
   await consumeSse(
-    await fetch(`${BASE}/api/query/stream`, {
+    await apiFetch(`${BASE}/api/query/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -232,7 +341,7 @@ export async function streamQuery(
 
 /** Which generation backends this deployment can actually reach right now. */
 export async function getProviders(): Promise<ProvidersResponse> {
-  return parse<ProvidersResponse>(await fetch(`${BASE}/api/providers`))
+  return parse<ProvidersResponse>(await apiFetch(`${BASE}/api/providers`))
 }
 
 /**
@@ -243,7 +352,7 @@ export async function getProviders(): Promise<ProvidersResponse> {
  * than played.
  */
 export async function speak(text: string, language: Language): Promise<SpeakResponse> {
-  const response = await fetch(`${BASE}/api/speak`, {
+  const response = await apiFetch(`${BASE}/api/speak`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, language }),
@@ -277,7 +386,7 @@ export async function pullLocalModel(handlers: {
   onDone?: () => void
   onError?: (message: string) => void
 }): Promise<void> {
-  const response = await fetch(`${BASE}/api/providers/pull`, { method: 'POST' })
+  const response = await apiFetch(`${BASE}/api/providers/pull`, { method: 'POST' })
   if (!response.body) throw new ApiError('No response stream', 'NO_STREAM', response.status)
 
   const reader = response.body.getReader()
