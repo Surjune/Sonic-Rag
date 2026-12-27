@@ -1,10 +1,10 @@
 import { AnimatePresence, motion } from 'framer-motion'
 import { Activity, AudioLines, Layers, Mic, ShieldCheck } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { ProviderSwitch } from './components/ProviderSwitch'
 import { Badge } from './components/ui'
-import { getHealth, getProviders } from './lib/api'
-import type { HealthResponse, LatencySample, ProvidersResponse } from './lib/types'
+import { getHealth, getHealthState, getProviders, subscribeHealth } from './lib/api'
+import type { LatencySample, ProvidersResponse } from './lib/types'
 import { Analytics } from './tabs/Analytics'
 import { ChunkExplorer } from './tabs/ChunkExplorer'
 import { Guardrails } from './tabs/Guardrails'
@@ -31,8 +31,7 @@ type TabId = (typeof TABS)[number]['id']
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('playground')
-  const [health, setHealth] = useState<HealthResponse | null>(null)
-  const [healthError, setHealthError] = useState<string | null>(null)
+  const { health, error: healthError, connecting } = useSyncExternalStore(subscribeHealth, getHealthState)
   const [samples, setSamples] = useState<LatencySample[]>([])
   const [providers, setProviders] = useState<ProvidersResponse | null>(null)
   // Which backend answers. Remembered, so choosing local once does not have to
@@ -44,19 +43,6 @@ export default function App() {
       return 'groq'
     }
   })
-
-  useEffect(() => {
-    const load = () =>
-      getHealth()
-        .then((result) => {
-          setHealth(result)
-          setHealthError(null)
-        })
-        .catch((error: Error) => setHealthError(error.message))
-    void load()
-    const timer = setInterval(() => void load(), 10000)
-    return () => clearInterval(timer)
-  }, [])
 
   const refreshProviders = useCallback(() => {
     getProviders()
@@ -71,7 +57,22 @@ export default function App() {
       .catch(() => setProviders(null))
   }, [])
 
-  useEffect(() => refreshProviders(), [refreshProviders])
+  // One bounded startup check on a visit; no recurring health timer.
+  useEffect(() => {
+    void getHealth()
+      .catch(() => { /* The status badge reports the error and permits retry. */ })
+  }, [])
+
+  // Refresh model availability once when a fresh health check succeeds,
+  // including recovery from failed startup. This is not a polling effect.
+  useEffect(() => {
+    if (health) refreshProviders()
+  }, [health, refreshProviders])
+
+  const checkStatus = () => {
+    void getHealth(true)
+      .catch(() => { /* The status badge reports the error. */ })
+  }
 
   useEffect(() => {
     try {
@@ -132,8 +133,10 @@ export default function App() {
           row again.
         */}
         <div className="flex w-full shrink-0 flex-wrap items-center gap-2 md:ml-auto md:w-auto">
-          {healthError ? (
-            <Badge tone="rose">backend unreachable</Badge>
+          {connecting ? (
+            <Badge tone="slate">waking backend…</Badge>
+          ) : healthError ? (
+            <span title={healthError}><Badge tone="rose">backend unreachable; retry</Badge></span>
           ) : health ? (
             <>
               <Badge tone={health.index_loaded ? 'emerald' : 'rose'}>
@@ -153,8 +156,17 @@ export default function App() {
               </span>
             </>
           ) : (
-            <Badge tone="slate">connecting…</Badge>
+            <Badge tone="slate">not checked</Badge>
           )}
+          <button
+            type="button"
+            onClick={checkStatus}
+            disabled={connecting}
+            title="Check backend status on demand; an idle backend may take a minute to wake"
+            className="rounded border border-white/15 px-2 py-1 text-[10px] text-emerald-100/70 disabled:opacity-50"
+          >
+            Check status
+          </button>
         </div>
       </header>
 
