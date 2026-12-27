@@ -62,8 +62,6 @@ export function Guardrails({ threshold }: { threshold: number }) {
 
   useEffect(() => {
     void refresh()
-    const timer = setInterval(() => void refresh(), 4000)
-    return () => clearInterval(timer)
   }, [refresh])
 
   const runProbe = async (query: string, label: string) => {
@@ -164,7 +162,7 @@ export function Guardrails({ threshold }: { threshold: number }) {
           <SectionTitle
             icon={<ShieldCheck size={14} className="text-emerald-400" />}
             title="Audit log"
-            hint="live"
+            hint="on demand"
           />
           <button
             type="button"
